@@ -22,6 +22,24 @@ import (
 
 const maxText = 64 * 1024
 
+// Slow-consumer isolation (experiment): per-conn bounded queue,
+// dedicated writer goroutine, per-frame write deadline. Broadcast
+// never blocks on a lagging conn; a full queue disconnects it.
+const (
+	// Byte-bounded, not just frame-bounded: a 32-frame queue
+	// disconnected healthy clients under a 200-msg small burst
+	// (producer outran writer syscalls briefly). 4 MiB absorbs
+	// small bursts; ~66 flood frames (60KB) trips a true laggard.
+	sendQueueFrames = 1024
+	sendQueueBytes  = 4 << 20
+	writeTimeout    = 2 * time.Second
+)
+
+type frame struct {
+	op      byte
+	payload []byte
+}
+
 type Event struct {
 	Room    string          `json:"room"`
 	Kind    string          `json:"kind"`
@@ -54,11 +72,59 @@ type broker struct {
 	nextID atomic.Uint64
 }
 type conn struct {
-	nc   net.Conn
-	br   *bufio.Reader
-	mu   sync.Mutex
-	id   uint64
-	room string
+	nc        net.Conn
+	br        *bufio.Reader
+	id        uint64
+	room      string
+	send      chan frame
+	done      chan struct{}
+	closeOnce sync.Once
+	mu        sync.Mutex
+	queued    int // bytes currently in send
+}
+
+func (c *conn) close() {
+	c.closeOnce.Do(func() {
+		close(c.done)
+		c.nc.Close()
+	})
+}
+
+// enqueue is non-blocking. Full queue = lagging consumer: disconnect
+// it rather than stall the room or backpressure the sender.
+func (c *conn) enqueue(op byte, payload []byte) {
+	c.mu.Lock()
+	if c.queued+len(payload) > sendQueueBytes {
+		c.mu.Unlock()
+		c.close() // lagging consumer: visible disconnect, not silent drop
+		return
+	}
+	c.queued += len(payload)
+	c.mu.Unlock()
+	select {
+	case c.send <- frame{op, payload}:
+	case <-c.done:
+	default: // frame cap hit (many tiny frames)
+		c.close()
+	}
+}
+
+func (c *conn) writer() {
+	for {
+		select {
+		case f := <-c.send:
+			c.mu.Lock()
+			c.queued -= len(f.payload)
+			c.mu.Unlock()
+			c.nc.SetWriteDeadline(time.Now().Add(writeTimeout))
+			if err := c.writeFrameDirect(f.op, f.payload); err != nil {
+				c.close()
+				return
+			}
+		case <-c.done:
+			return
+		}
+	}
 }
 
 func Serve(addr string) error {
@@ -83,7 +149,7 @@ func Serve(addr string) error {
 
 func (b *broker) handle(nc net.Conn) {
 	defer nc.Close()
-	c := &conn{nc: nc, br: bufio.NewReader(nc), id: b.nextID.Add(1)}
+	c := &conn{nc: nc, br: bufio.NewReader(nc), id: b.nextID.Add(1), send: make(chan frame, sendQueueFrames), done: make(chan struct{})}
 	if err := c.handshake(); err != nil {
 		return
 	}
@@ -109,7 +175,9 @@ func (b *broker) handle(nc net.Conn) {
 		b.mu.Lock()
 		delete(b.rooms[c.room], c)
 		b.mu.Unlock()
+		c.close()
 	}()
+	go c.writer()
 	c.writeText(fmt.Sprintf("welcome:%d:%s", c.id, c.room))
 	for {
 		op, payload, err := c.readFrame()
@@ -199,10 +267,11 @@ func (c *conn) readFrame() (byte, []byte, error) {
 	return op, payload, nil
 }
 
-func (c *conn) writeText(s string) { c.writeFrame(1, []byte(s)) }
-func (c *conn) writeFrame(op byte, payload []byte) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (c *conn) writeText(s string) { c.enqueue(1, []byte(s)) }
+func (c *conn) writeFrame(op byte, payload []byte) { c.enqueue(op, payload) }
+
+// writeFrameDirect is called only by the conn's writer goroutine.
+func (c *conn) writeFrameDirect(op byte, payload []byte) error {
 	var h []byte
 	switch {
 	case len(payload) < 126:
@@ -214,5 +283,6 @@ func (c *conn) writeFrame(op byte, payload []byte) {
 		h[0], h[1] = 0x80|op, 127
 		binary.BigEndian.PutUint64(h[2:], uint64(len(payload)))
 	}
-	c.nc.Write(append(h, payload...))
+	_, err := c.nc.Write(append(h, payload...))
+	return err
 }

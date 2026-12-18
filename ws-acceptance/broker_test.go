@@ -95,3 +95,40 @@ func TestNonLoopbackRefused(t *testing.T) {
 		t.Fatal("empty WS_TOKEN must fail")
 	}
 }
+
+func TestSlowConsumerQueueDisconnect(t *testing.T) {
+	// Byte-bounded queue: enqueue past 4 MiB without a reader
+	// disconnects the lagging conn instead of blocking broadcast.
+	a, b := net.Pipe()
+	defer b.Close()
+	c := &conn{nc: a, send: make(chan frame, sendQueueFrames), done: make(chan struct{})}
+	big := make([]byte, 1<<20)
+	for i := 0; i < 4; i++ {
+		c.enqueue(1, big)
+	}
+	select {
+	case <-c.done:
+		t.Fatal("disconnected at exactly queue bound")
+	default:
+	}
+	c.enqueue(1, big) // exceeds bound
+	select {
+	case <-c.done:
+	case <-time.After(time.Second):
+		t.Fatal("lagging conn not disconnected on full queue")
+	}
+	// Healthy conn: small enqueue does not disconnect.
+	a2, b2 := net.Pipe()
+	defer b2.Close()
+	c2 := &conn{nc: a2, send: make(chan frame, sendQueueFrames), done: make(chan struct{})}
+	c2.enqueue(1, []byte("hello"))
+	select {
+	case <-c2.done:
+		t.Fatal("healthy conn disconnected")
+	default:
+	}
+	if len(c2.send) != 1 {
+		t.Fatal("frame not queued")
+	}
+	c2.close()
+}
