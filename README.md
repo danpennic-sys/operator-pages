@@ -56,3 +56,8 @@ python3 check_refs.py [board.json|export/billboard-static.json] [artifacts_dir]
 Reports which referenced hashes are present in the given folder and which are absent. Does not affect chain verification.
 
 The board starts empty. Nothing is written until you append the genesis entry.
+
+## Repository index
+
+The complete index of repositories under the `danpennic-sys` account is maintained in
+[docs/repository-index.md](docs/repository-index.md).
